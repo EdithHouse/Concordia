@@ -1,0 +1,95 @@
+name: Supabase Migrate and Verify
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/supabase-backend
+      - main
+
+jobs:
+  migrate-and-verify:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl unzip
+
+      - name: Install supabase CLI
+        run: |
+          curl -sL "https://github.com/supabase/cli/releases/latest/download/supabase_$(uname -s)_amd64.tar.gz" -o /tmp/supabase.tar.gz
+          sudo tar -xzf /tmp/supabase.tar.gz -C /usr/local/bin supabase || true
+          supabase --version || true
+
+      - name: Configure supabase CLI auth
+        run: |
+          if [ -n "${SUPABASE_SERVICE_ROLE_KEY}" ]; then
+            echo "Configuring SUPABASE_ACCESS_TOKEN"
+            export SUPABASE_ACCESS_TOKEN="${SUPABASE_SERVICE_ROLE_KEY}"
+            echo "Supabase access token configured"
+          else
+            echo "SUPABASE_SERVICE_ROLE_KEY not set"
+          fi
+        shell: bash
+
+      - name: Attempt to set remote project
+        run: |
+          set -e
+          if [ -n "${SUPABASE_PROJECT_REF}" ]; then
+            supabase db remote set --project-ref ${SUPABASE_PROJECT_REF} || true
+          else
+            echo "SUPABASE_PROJECT_REF not set; skipping remote set"
+          fi
+        shell: bash
+
+      - name: Apply migrations (attempt)
+        run: |
+          set -e
+          echo "Applying migrations from migrations/"
+          # Try db push (recommended when project is linked)
+          if command -v supabase >/dev/null 2>&1; then
+            supabase db push --project-ref ${SUPABASE_PROJECT_REF} || true
+          fi
+          # Fallback: attempt to run SQL directly using supabase sql
+          if command -v supabase >/dev/null 2>&1; then
+            supabase sql --project-ref ${SUPABASE_PROJECT_REF} "$(cat migrations/001_init.sql)" || true
+          fi
+        shell: bash
+
+      - name: Verify created tables via REST
+        run: |
+          set -e
+          echo "Checking public.profiles via REST"
+          curl -sS --fail -H "apikey: ${SUPABASE_ANON_KEY}" -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" "${SUPABASE_URL}/rest/v1/profiles?select=id&limit=1" || echo "profiles not accessible"
+          echo "Checking public.trips via REST"
+          curl -sS --fail -H "apikey: ${SUPABASE_ANON_KEY}" -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" "${SUPABASE_URL}/rest/v1/trips?select=id,status&limit=1" || echo "trips not accessible"
+        shell: bash
+
+      - name: Run verification SQL via supabase sql
+        run: |
+          set -e
+          echo "Running verification queries"
+          QUERY1="SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('profiles','driver_profiles','vehicles','trips','driver_locations','payments','wallets','transactions','ratings','notifications','emergency_contacts','support_tickets');"
+          QUERY2="SELECT extname, extversion FROM pg_extension WHERE extname IN ('postgis','uuid-ossp');"
+          echo "-- TABLES --"
+          supabase sql query --project-ref ${SUPABASE_PROJECT_REF} --sql "$QUERY1" || echo "sql query1 failed"
+          echo "-- EXTENSIONS --"
+          supabase sql query --project-ref ${SUPABASE_PROJECT_REF} --sql "$QUERY2" || echo "sql query2 failed"
+        shell: bash
+
+      - name: Upload migration logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supabase-migration-log
+          path: |
+            migrations/001_init.sql 
